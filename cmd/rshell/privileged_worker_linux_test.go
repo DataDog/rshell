@@ -22,18 +22,21 @@ import (
 	"time"
 
 	sandboxlandlock "github.com/DataDog/rshell/internal/sandbox/landlock"
+	internalsystemd "github.com/DataDog/rshell/internal/systemd"
+	"github.com/DataDog/rshell/interp"
 	"github.com/DataDog/rshell/privilegedhelper"
 	"github.com/stretchr/testify/require"
 )
 
 func TestServePrivilegedWorker(t *testing.T) {
 	command := &privilegedhelper.VerifiedCommand{
-		TaskID:             "task-1",
-		Command:            "echo hello",
-		Mode:               privilegedhelper.ExecutionModeReadOnly,
-		AllowedCommands:    []string{"rshell:echo"},
-		AllowedPaths:       []string{"/var/log:ro"},
-		ElevatableCommands: []string{"rshell:truncate"},
+		TaskID:                "task-1",
+		Command:               "echo hello",
+		Mode:                  privilegedhelper.ExecutionModeReadOnly,
+		AllowedCommands:       []string{"rshell:echo"},
+		AllowedPaths:          []string{"/var/log:ro"},
+		AllowedSystemServices: map[string][]string{"mysql.service": {"read", "restart"}},
+		ElevatableCommands:    []string{"rshell:truncate"},
 	}
 	var input bytes.Buffer
 	require.NoError(t, writeWorkerMessage(&input, workerRequest{Version: workerProtocolVersion, Command: command}))
@@ -159,7 +162,7 @@ func TestTrustedPathsForCommands(t *testing.T) {
 		trustedReadOnlyFile("/proc/sys/kernel/hostname"),
 		trustedReadOnlyFile("/proc/sys/kernel/osrelease"),
 		trustedReadOnlyFile("/proc/sys/kernel/version"),
-		trustedReadOnlyFile("/proc/sys/kernel/arch"),
+		{Path: "/proc/sys/kernel/arch", Kind: sandboxlandlock.TrustedPathFile, Access: sandboxlandlock.TrustedPathReadOnly, Optional: true},
 	}, paths)
 }
 
@@ -172,6 +175,55 @@ func TestTrustedPathsForCommandsProcSubsumesProcNet(t *testing.T) {
 
 func TestTrustedPathsForCommandsIgnoresUnrelatedCommands(t *testing.T) {
 	require.Empty(t, trustedPathsForCommands([]string{"rshell:echo", "rshell:cat"}))
+}
+
+func TestTrustedPathsForPolicyAddsReadOnlyJournalAccess(t *testing.T) {
+	target := internalsystemd.Target{
+		JournalDirs:   []string{"/journal/persistent", "/journal/runtime"},
+		MachineIDPath: "/systemd/machine-id",
+	}
+	paths := trustedPathsForPolicy(&privilegedhelper.VerifiedCommand{
+		Mode:                  privilegedhelper.ExecutionModeReadOnly,
+		AllowedCommands:       []string{"rshell:journalctl"},
+		AllowedSystemServices: map[string][]string{"mysql.service": {"read"}},
+	}, target)
+	require.Equal(t, []sandboxlandlock.TrustedPath{
+		trustedReadOnlyFile("/systemd/machine-id"),
+		{Path: "/journal/persistent", Kind: sandboxlandlock.TrustedPathDirectory, Access: sandboxlandlock.TrustedPathReadOnly, Optional: true},
+		{Path: "/journal/runtime", Kind: sandboxlandlock.TrustedPathDirectory, Access: sandboxlandlock.TrustedPathReadOnly, Optional: true},
+	}, paths)
+}
+
+func TestTrustedPathsForPolicyAddsJournalRemovalOnlyForActiveCleanGrant(t *testing.T) {
+	target := internalsystemd.Target{JournalDirs: []string{"/journal"}, MachineIDPath: "/systemd/machine-id"}
+	command := &privilegedhelper.VerifiedCommand{
+		AllowedCommands:       []string{"rshell:journalctl"},
+		AllowedSystemServices: map[string][]string{"systemd-journald.service": {"clean"}},
+	}
+
+	command.Mode = privilegedhelper.ExecutionModeReadOnly
+	require.Empty(t, trustedPathsForPolicy(command, target))
+
+	command.Mode = privilegedhelper.ExecutionModeRemediation
+	require.Equal(t, []sandboxlandlock.TrustedPath{
+		trustedReadOnlyFile("/systemd/machine-id"),
+		{Path: "/journal", Kind: sandboxlandlock.TrustedPathDirectory, Access: sandboxlandlock.TrustedPathReadRemoveFiles, Optional: true},
+	}, trustedPathsForPolicy(command, target))
+}
+
+func TestTrustedPathsForPolicyAddsManagerIdentityOnlyForActiveSystemctlGrant(t *testing.T) {
+	target := internalsystemd.Target{MachineIDPath: "/systemd/machine-id"}
+	command := &privilegedhelper.VerifiedCommand{
+		Mode:                  privilegedhelper.ExecutionModeRemediation,
+		AllowedCommands:       []string{"rshell:systemctl"},
+		AllowedSystemServices: map[string][]string{"mysql.service": {"restart"}},
+	}
+	require.Equal(t, []sandboxlandlock.TrustedPath{
+		trustedReadOnlyFile("/systemd/machine-id"),
+	}, trustedPathsForPolicy(command, target))
+
+	command.Mode = privilegedhelper.ExecutionModeReadOnly
+	require.Empty(t, trustedPathsForPolicy(command, target))
 }
 
 func TestHelperExecutorUsesFreshWorkersAndEffectivePolicy(t *testing.T) {
@@ -238,4 +290,40 @@ func TestPrivilegedWorkerFixture(t *testing.T) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+func TestRejectElevatedPipelines(t *testing.T) {
+	rejected := []string{
+		"sudo cat f | grep x",
+		"marker=sudo; ($marker cat f) | grep x",
+		"marker=sudo; $marker cat f | grep x",
+		"\"sudo\" cat f | grep x",
+		"s\\udo cat f | grep x",
+		"$(echo sudo) cat f | grep x",
+		"sud? cat f | grep x",
+		"echo x | grep x; sudo cat f",
+		"s{u..u}do cat f | grep x",
+		"s{u,}do cat f | grep x",
+		"{sudo,} cat f | grep x",
+		"{,} sudo cat f | grep x",
+		"echo x | grep x; s{u..u}do cat f",
+		"~ cat f | grep x",
+	}
+	for _, script := range rejected {
+		program, err := interp.ParseScript(script, "")
+		require.NoError(t, err, script)
+		require.Error(t, rejectElevatedPipelines(program), script)
+	}
+	allowed := []string{
+		"sudo cat f",
+		"(sudo cat f)",
+		"cat f | grep x",
+		"marker=sudo; $marker cat f",
+		"cat f | grep x; /usr/bin/x-y_z.1 f",
+	}
+	for _, script := range allowed {
+		program, err := interp.ParseScript(script, "")
+		require.NoError(t, err, script)
+		require.NoError(t, rejectElevatedPipelines(program), script)
+	}
 }

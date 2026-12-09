@@ -1,5 +1,9 @@
 # Contributing to rshell
 
+> [!WARNING]
+> **This repository is no longer maintained and does not accept contributions.** As of **2026-11-02**, rshell development has moved to https://github.com/DataDog/datadog-agent/tree/main/pkg/rshell.
+> Please open issues and pull requests against [DataDog/datadog-agent](https://github.com/DataDog/datadog-agent) instead, following that repository's contributing guidelines. The guide below is kept for historical reference only.
+
 First of all, thanks for contributing!
 
 ## Submitting Issues
@@ -30,6 +34,27 @@ See `docs/RULES.md` for the underlying implementation rules.
 - `make test` — Go unit tests.
 - `make test_against_bash` — runs `tests/scenarios/*.yaml` against real bash in Docker and diffs output byte-for-byte. Required before submitting any change touching `tests/scenarios/` or a builtin.
 - Prefer adding a scenario test (`tests/scenarios/`) over a Go test; only use Go tests when a scenario cannot express the required behavior.
+
+The Linux selective-elevation seccomp test and both Landlock enforcement tests
+require `CGO_ENABLED=0`, matching the production privileged helper. The other
+sandbox tests and the external-helper integration driver also run in cgo/race
+builds. CI has a dedicated root job that requires all four enforcement and
+integration checks to pass; skipped checks fail that job. The helper binary must
+be executable and its parent directories traversable by the service account
+(`nobody` in the integration test).
+
+To exercise these checks locally on a Linux host with Landlock ABI 3+ and seccomp:
+
+```bash
+CGO_ENABLED=0 go test -c -o /tmp/rshell-landlock.test ./internal/sandbox/landlock
+CGO_ENABLED=0 go test -c -o /tmp/rshell-seccomp.test ./internal/sandbox/seccomp
+CGO_ENABLED=0 go build -o /tmp/rshell-root-helper ./cmd/rshell
+go test -race -c -o /tmp/rshell-root-integration.test ./cmd/rshell
+sudo /tmp/rshell-landlock.test -test.v
+sudo /tmp/rshell-seccomp.test -test.v
+sudo env RSHELL_ROOT_INTEGRATION=1 RSHELL_BINARY=/tmp/rshell-root-helper \
+  /tmp/rshell-root-integration.test -test.v -test.run='^TestPrivilegedHelperRootIntegration$'
+```
 
 ## Code Review
 

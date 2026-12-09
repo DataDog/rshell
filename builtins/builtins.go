@@ -57,6 +57,27 @@ const MaxFileRemovalsPerRun = 100
 // subsequent removal in the same run will fail the same way.
 var ErrRemoveBudgetExceeded = errors.New("run-wide file removal budget exceeded")
 
+// ErrWriteOutcomeUnknown is returned (wrapped) by CallContext.WriteRegularFile
+// when ctx becomes done while the underlying write is still running in an
+// abandoned background goroutine, rather than a plain ctx.Err() from a
+// check that ran before any byte was written, or a genuine I/O error from a
+// completed attempt. It specifically signals that the target file's
+// descriptor may still be actively written to for an indeterminate time
+// after the call returns, so a caller must not perform a second, concurrent
+// write against the same path (e.g. a restore-on-failure attempt) until it
+// can otherwise establish the abandoned write has actually stopped — doing
+// so anyway would race the abandoned write on the same inode, and whichever
+// write lands last wins, silently corrupting the file regardless of which
+// caller's content "should" have won. mutated is still conservatively
+// reported as true alongside this error, since a caller that has some
+// other, safe way to eventually retry a restore (e.g. after re-verifying
+// the file's identity once it can establish the abandoned write has
+// stopped) still needs to know a restore may be warranted at all — mutated
+// only distinguishes "nothing to restore" from "something might need
+// restoring"; this error additionally distinguishes "safe to restore now"
+// from "not safe to restore yet".
+var ErrWriteOutcomeUnknown = errors.New("write outcome unknown: a background write may still be in progress")
+
 // FlagSet is a type alias for pflag.FlagSet. Command files receive a *FlagSet
 // from the framework without needing to import pflag directly (the builtins
 // package is always allowed by the import allowlist).
@@ -151,7 +172,6 @@ func NoFlags(fn HandlerFunc) func(*FlagSet) HandlerFunc {
 func (c Command) Register() {
 	name := c.Name
 	factory := c.MakeFlags
-	normalize := c.NormalizeArgs
 	if _, exists := featureByName[name]; exists {
 		panic("builtin name conflicts with rshell feature: " + name)
 	}
@@ -175,41 +195,18 @@ func (c Command) Register() {
 		RemediationOnly:          c.RemediationOnly,
 		RemediationDeniedMessage: denied,
 	}
+	commandRegistry[name] = c
 	addToRegistry(name, func(ctx context.Context, callCtx *CallContext, args []string) Result {
-		fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
-		fs.SetOutput(io.Discard) // handler formats errors itself
-		handler := factory(fs)
-		if !fs.HasFlags() {
-			// No flags declared: pass all args through unchanged.
-			return handler(ctx, callCtx, args)
-		}
-		if normalize != nil {
-			args = normalize(args)
-		}
+		handler, fs, operands, err := c.parseArgs(args)
 		hasHelp := fs.Lookup("help") != nil
-		// Honor `--help` once it's reached in argv to match GNU coreutils.
-		// flagparser.TrialHelpTrimIndex trial-parses the prefix; if every
-		// preceding option parses cleanly the suffix is safely discardable
-		// and the builtin's handler short-circuits on `--help`. Builtins
-		// with handler-time validation (e.g. head/tail's numeric -n/-c
-		// checks) must validate BEFORE the `--help` short-circuit fires,
-		// otherwise an invalid value followed by `--help` would silently
-		// print help.
-		if hasHelp {
-			if idx, ok := flagparser.TrialHelpTrimIndex(name, func(trial *pflag.FlagSet) {
-				_ = factory(trial)
-			}, args); ok {
-				args = args[:idx+1]
-			}
-		}
-		if err := fs.Parse(args); err != nil {
-			callCtx.Errf("%s: %s\n", name, flagparser.RewriteError(err, args))
+		if err != nil {
+			callCtx.Errf("%s: %s\n", name, err)
 			if hasHelp {
 				callCtx.Errf("Try '%s --help' for more information.\n", name)
 			}
 			return Result{Code: 1}
 		}
-		return handler(ctx, callCtx, fs.Args())
+		return handler(ctx, callCtx, operands)
 	})
 }
 
@@ -302,6 +299,33 @@ type CallContext struct {
 	// budget is exhausted, Remove returns ErrRemoveBudgetExceeded without
 	// touching the file. Failed removals are not charged.
 	Remove func(ctx context.Context, path string) error
+
+	// WriteRegularFile atomically validates that path is (and remains) a
+	// regular file and overwrites its entire content with data, sharing a
+	// single file descriptor across the type check and the write so nothing
+	// can be swapped in between validation and the destructive write (e.g. a
+	// FIFO or device substituted for the checked regular file). It never
+	// creates a missing file. Only available in remediation mode; nil
+	// otherwise.
+	//
+	// expectedIdentity, if non-nil, must be an fs.FileInfo obtained from a
+	// prior Stat of the same descriptor the caller read data's replacement
+	// content from (or, for a restore call, the descriptor the original
+	// content came from). The write is rejected if the file opened for
+	// writing is not the same file (compared via os.SameFile) — this closes
+	// the identity gap that the single-descriptor type check alone cannot:
+	// that check proves the descriptor opened for writing is *a* regular
+	// file, not that it is the *same* regular file the caller's data is
+	// derived from. Pass nil to skip the identity check (e.g. when the
+	// caller has no prior read to pin against).
+	//
+	// The returned bool reports whether this call actually mutated the
+	// file's on-disk content before returning, regardless of whether it
+	// also returned an error — letting a caller distinguish "failed after
+	// already changing some bytes, so a best-effort restore is warranted"
+	// from "failed (e.g. cancelled) before touching the file at all, so it
+	// is untouched and no restore should be attempted".
+	WriteRegularFile func(ctx context.Context, path string, data []byte, expectedIdentity fs.FileInfo) (mutated bool, err error)
 
 	// RemediationMode reports whether the shell is running in remediation mode.
 	// When false (read-only mode), write-capable builtins such as truncate are
@@ -471,11 +495,41 @@ func (c *CallContext) Errf(format string, a ...any) {
 // or otherwise shell-quote the value; it only neutralizes runes that are
 // dangerous in a raw stderr stream, mirroring the "literal" tier of GNU
 // coreutils' quotearg rather than its full shell-quoting modes.
+//
+// Escaping a literal backslash makes this the wrong choice for
+// already-formatted diagnostic text that may legitimately contain one
+// (e.g. a Windows path separator) — use SafeMessage for that case instead.
 func SafeOperand(s string) string {
+	return escapeUnsafeRunes(s, true)
+}
+
+// SafeMessage escapes the same control characters as SafeOperand —
+// newlines, tabs, ESC, and other non-printable or Unicode line/format
+// characters — but leaves a literal backslash untouched.
+//
+// Use this (instead of SafeOperand) when the string being escaped is
+// already-formatted diagnostic text that may legitimately contain a
+// backslash for a reason unrelated to escaping — most notably a Windows
+// path separator embedded in an *os.PathError's Error() string. Escaping
+// backslash there would double every separator and corrupt the message
+// (e.g. "missing_dir\out.txt" becoming "missing_dir\\out.txt"). For a raw,
+// unformatted user-supplied operand (a shell-script argument, a filename),
+// use SafeOperand instead: there, a literal backslash could itself be used
+// to build a forged escape sequence once the result is re-displayed, so it
+// must be escaped too.
+func SafeMessage(s string) string {
+	return escapeUnsafeRunes(s, false)
+}
+
+// escapeUnsafeRunes is the shared implementation behind SafeOperand and
+// SafeMessage. escapeBackslash controls whether a literal backslash is
+// itself escaped (SafeOperand: yes; SafeMessage: no, see SafeMessage's doc
+// comment for why).
+func escapeUnsafeRunes(s string, escapeBackslash bool) string {
 	var b strings.Builder
 	for _, r := range s {
 		switch {
-		case r == '\\':
+		case r == '\\' && escapeBackslash:
 			b.WriteString(`\\`)
 		case r == '\n':
 			b.WriteString(`\n`)
@@ -496,12 +550,20 @@ func SafeOperand(s string) string {
 	return b.String()
 }
 
-// IsBrokenPipe reports whether err is a broken-pipe (EPIPE) error,
-// which occurs when writing to a pipe whose read end has been closed.
-// In bash this triggers SIGPIPE which silently terminates the writer;
-// builtins should use this to suppress error messages on pipe closure.
+// IsBrokenPipe reports whether err is a broken-pipe error, which occurs
+// when writing to a pipe whose read end has been closed. In bash this
+// triggers SIGPIPE which silently terminates the writer; builtins should
+// use this to suppress error messages on pipe closure.
+//
+// On Unix this is syscall.EPIPE. On Windows, os.Pipe's write side reports
+// ERROR_BROKEN_PIPE (109) or ERROR_NO_DATA (232) instead — there is no
+// EPIPE errno on that platform. Those two numeric codes are only checked
+// on Windows (via isBrokenPipePlatform, in the *_windows.go/*_other.go
+// pair): checking them unconditionally on every platform would be wrong,
+// since errno 109 is ETOOMANYREFS on Linux — a real, unrelated error that
+// must not be misreported as a closed pipe.
 func IsBrokenPipe(err error) bool {
-	return err != nil && errors.Is(err, syscall.EPIPE)
+	return err != nil && (errors.Is(err, syscall.EPIPE) || isBrokenPipePlatform(err))
 }
 
 // FileID is a comparable file identity for cycle detection.
@@ -632,4 +694,46 @@ func NormalizeBareNumberArg(args []string, valueFlags []string) []string {
 		return out
 	}
 	return args
+}
+
+var commandRegistry = map[string]Command{}
+
+// InspectArgs parses a registered command's flags without calling its handler.
+// It uses exactly the same normalization and flag parsing as execution. The
+// returned flag set and operands belong to the caller. Handler-level validation
+// (such as parsing a sed program) is not performed.
+func InspectArgs(name string, args []string) (*FlagSet, []string, error) {
+	c, ok := commandRegistry[name]
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown command %q", name)
+	}
+	// Normalizers and flag parsers may rewrite their input.
+	_, fs, operands, err := c.parseArgs(append([]string(nil), args...))
+	return fs, operands, err
+}
+
+func (c Command) parseArgs(args []string) (HandlerFunc, *FlagSet, []string, error) {
+	fs := pflag.NewFlagSet(c.Name, pflag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	handler := c.MakeFlags(fs)
+	if !fs.HasFlags() {
+		return handler, fs, args, nil
+	}
+	if c.NormalizeArgs != nil {
+		args = c.NormalizeArgs(args)
+	}
+	// Honor --help only when all preceding options parse successfully. Keep
+	// this shared with execution so flags after --help have identical meaning.
+	// Handler-time validation remains the handler's responsibility.
+	if fs.Lookup("help") != nil {
+		if idx, ok := flagparser.TrialHelpTrimIndex(c.Name, func(trial *pflag.FlagSet) {
+			_ = c.MakeFlags(trial)
+		}, args); ok {
+			args = args[:idx+1]
+		}
+	}
+	if err := fs.Parse(args); err != nil {
+		return handler, fs, nil, fmt.Errorf("%s", flagparser.RewriteError(err, args))
+	}
+	return handler, fs, fs.Args(), nil
 }

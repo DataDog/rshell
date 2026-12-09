@@ -159,23 +159,31 @@ var internalPerPackageSymbols = map[string][]string{
 		"golang.org/x/sys/unix.Stat",     // 🟠 stats an fd's magic symlink path to get Type/Device/Size/Node, including for deleted-but-open files; read-only, no write capability.
 		"golang.org/x/sys/unix.Stat_t",   // 🟢 struct type carrying stat(2) data; pure data type.
 	},
+	"boundedreplace": {
+		"strings.Count", // 🟢 counts template markers to size a replacement before building it; pure function, no I/O.
+	},
 	"sizeparse": {
 		"errors.New",       // 🟢 creates sentinel parse errors; pure function, no I/O.
 		"strconv.ParseInt", // 🟢 string-to-int conversion with base/bit-size; pure function, no I/O.
 	},
 	"procsyskernel": {
+		"errors.Is",           // 🟢 detects a missing sys/kernel/arch (os.ErrNotExist) before falling back to uname(2); pure function, no I/O.
 		"fmt.Errorf",          // 🟢 error formatting; pure function, no I/O.
 		"io.LimitReader",      // 🟢 wraps a reader with a byte cap; pure wrapper, no I/O by itself.
 		"io.ReadAll",          // 🟠 reads all data from a reader; bounded by io.LimitReader.
 		"os.ModeCharDevice",   // 🟢 file mode constant; pure constant.
 		"os.O_RDONLY",         // 🟢 read-only file flag; pure constant.
 		"os.OpenFile",         // 🟠 opens kernel pseudo-files for reading; bypasses AllowedPaths by design.
+		"os.ErrNotExist",      // 🟢 sentinel error for a missing kernel pseudo-file; read-only constant, no I/O.
 		"path/filepath.Base",  // 🟢 returns the last element of a path; validates name is a plain basename.
 		"path/filepath.Clean", // 🟢 normalises path before use; pure function, no I/O.
 		"path/filepath.Join",  // 🟢 joins path elements; pure function, no I/O.
 		"strings.Contains",    // 🟢 checks for ".." traversal in procPath; pure function, no I/O.
 		"strings.TrimRight",   // 🟢 trims trailing characters; pure function, no I/O.
 		"syscall.O_NONBLOCK",  // 🟢 non-blocking open flag; prevents FIFO hang. Pure constant.
+		"golang.org/x/sys/unix.ByteSliceToString", // 🟢 (linux) converts uname(2)'s NUL-terminated machine field to a Go string; pure function, no I/O.
+		"golang.org/x/sys/unix.Uname",             // 🟠 (linux) read-only uname(2) fallback for the machine name on kernels < 6.1 without sys/kernel/arch; no write or exec capability.
+		"golang.org/x/sys/unix.Utsname",           // 🟢 (linux) struct type carrying uname(2) data; pure data type.
 	},
 	"procnetroute": {
 		"bufio.NewScanner", // 🟢 line-by-line reading of /proc/net/route; no write capability.
@@ -331,6 +339,91 @@ var internalPerPackageSymbols = map[string][]string{
 		"golang.org/x/sys/windows.GetNumberOfConsoleInputEvents", // 🟠 (windows) reports the count of queued console input events without consuming them; read-only inspection.
 		"golang.org/x/sys/windows.Handle",                        // 🟢 (windows) opaque file/handle type used to call PeekNamedPipe and GetFileType; pure type.
 	},
+	"ntfsmft": {
+		"bytes.Equal",                  // 🟢 compares a decoded ASCII extension against a wanted extension; pure function, no I/O.
+		"cmp.Compare",                  // 🟢 orders $MFT $DATA segments by their LowestVcn; pure function, no I/O.
+		"container/heap.Fix",           // 🟢 re-establishes the top-N min-heap invariant after replacing the root; pure in-memory.
+		"container/heap.Push",          // 🟢 pushes a candidate onto the top-N min-heap; pure in-memory.
+		"context.Context",              // 🟢 deadline/cancellation interface honoured between MFT chunks; no side effects.
+		"encoding/binary.LittleEndian", // 🟢 decodes little-endian MFT record/attribute fields from in-memory buffers; pure value, no I/O.
+		"errors.New",                   // 🟢 creates sentinel parse/volume errors (bad signature, torn write, unsupported layout); pure function, no I/O.
+		"fmt.Errorf",                   // 🟢 error formatting; pure function, no I/O.
+		"math.MaxInt64",                // 🟢 rejects raw NTFS size fields whose high bit is set (would wrap negative on int64 conversion); pure constant, no I/O.
+		"path/filepath.Clean",          // 🟢 normalises the already-absolute scan target / exclude paths; pure function, no I/O.
+		"path/filepath.IsAbs",          // 🟢 rejects relative scan target / exclude paths so the host process cwd is never consulted; pure function, no I/O.
+		"path/filepath.Match",          // 🟢 evaluates a --find-glob pattern against a basename; pure function, no I/O.
+		"regexp.Compile",               // 🟢 compiles a --find-regex pattern with the RE2 (linear-time) engine; pure, no I/O.
+		"regexp.Regexp",                // 🟢 compiled-regex type held in a match slot; pure type, no I/O.
+		"slices.Clone",                 // 🟢 copies the $MFT segment list before sorting so the caller's order is untouched; pure, no I/O.
+		"slices.SortFunc",              // 🟢 orders $MFT $DATA segments by VCN before merging them; pure function, no I/O.
+		"sort.Slice",                   // 🟢 orders immediate children, top-N files, and find blocks by size/name; pure function, no I/O.
+		"sort.SliceStable",             // 🟢 stably orders buckets and tree children by size then name; pure function, no I/O.
+		"strings.HasSuffix",            // 🟢 checks for a trailing path separator on the target; pure function, no I/O.
+		"strings.LastIndexByte",        // 🟢 finds the final ASCII extension separator after a non-ASCII UTF-16 decode; pure function, no I/O.
+		"strings.Split",                // 🟢 splits a comma-separated --find-ext value; pure function, no I/O.
+		"strings.ToLower",              // 🟢 case-folds child names for stable sort and normalises extensions; pure function, no I/O.
+		"strings.Trim",                 // 🟢 identifies dotfile basenames by removing literal '.' delimiters; pure function, no I/O.
+		"strings.ToUpper",              // 🟢 upcases the drive letter so paths differing only in drive case resolve identically; pure function, no I/O.
+		"strings.TrimPrefix",           // 🟢 strips a leading dot from a normalised extension; pure function, no I/O.
+		"strings.TrimSpace",            // 🟢 trims whitespace from split extension tokens; pure function, no I/O.
+		"strings.TrimSuffix",           // 🟢 strips a trailing backslash when building enumeration patterns; pure function, no I/O.
+		"time.Duration",                // 🟢 pass/wall timing type in Result; pure type, no I/O.
+		"time.Now",                     // 🟠 captures scan-phase start times for diagnostics; read-only, no side effects.
+		"time.Since",                   // 🟠 computes elapsed pass/wall durations; read-only, no side effects.
+		"time.Time",                    // 🟢 created/modified timestamp type on FileEntry; pure data type, no I/O.
+		"time.Unix",                    // 🟢 builds a Time from a displayed file's FILETIME nanoseconds during path resolution; pure constructor, no I/O.
+		"unsafe.Pointer",               // 🔴 passes the NTFS-volume-data struct to DeviceIoControl and the file-ID descriptor / path buffer to the kernel32 DLL calls via the syscall ABI. No pointer arithmetic; disk bytes are parsed with encoding/binary.
+		"unsafe.Sizeof",                // 🔴 computes the byte size of the volume-data and file-ID-descriptor structs passed to DeviceIoControl / OpenFileById; compile-time constant.
+		"golang.org/x/sys/windows.ByHandleFileInformation",      // 🟢 struct receiving GetFileInformationByHandle output (volume-internal file index); pure data type.
+		"golang.org/x/sys/windows.CloseHandle",                  // 🟠 closes the volume / per-file handles after reads; no data read or exec capability.
+		"golang.org/x/sys/windows.CreateFile",                   // 🔴 opens the raw volume device \\.\<drive>: (GENERIC_READ) and per-path metadata handles; read-only raw-device access, requires Administrator. Deliberately bypasses AllowedPaths (see AGENTS.md). TestNTFSMFTRawVolumeCapabilitiesArePinned pins every direct call site plus its access mask and flags.
+		"golang.org/x/sys/windows.DeviceIoControl",              // 🔴 issues FSCTL_GET_NTFS_VOLUME_DATA to read the volume geometry; read-only IOCTL, no write capability. TestNTFSMFTRawVolumeCapabilitiesArePinned pins every direct call site and the sole permitted control code.
+		"golang.org/x/sys/windows.ERROR_NO_MORE_FILES",          // 🟢 sentinel ending FindNextFile child enumeration; pure constant.
+		"golang.org/x/sys/windows.FILE_ATTRIBUTE_DIRECTORY",     // 🟢 flag identifying directory entries during child enumeration; pure constant.
+		"golang.org/x/sys/windows.FILE_ATTRIBUTE_REPARSE_POINT", // 🟢 flag marking junctions / symlinks / mount points; pure constant.
+		"golang.org/x/sys/windows.FILE_FLAG_BACKUP_SEMANTICS",   // 🟢 CreateFile flag required to open directories by path; pure constant.
+		"golang.org/x/sys/windows.FILE_FLAG_OPEN_REPARSE_POINT", // 🟢 CreateFile flag to resolve a reparse point's own MFT idx rather than its target; pure constant.
+		"golang.org/x/sys/windows.FILE_READ_ATTRIBUTES",         // 🟢 access mask for OpenFileById metadata-only opens; pure constant.
+		"golang.org/x/sys/windows.FILE_SHARE_DELETE",            // 🟢 share mode allowing concurrent delete while scanning; pure constant.
+		"golang.org/x/sys/windows.FILE_SHARE_READ",              // 🟢 share mode allowing concurrent reads while scanning; pure constant.
+		"golang.org/x/sys/windows.FILE_SHARE_WRITE",             // 🟢 share mode allowing concurrent writes while scanning; pure constant.
+		"golang.org/x/sys/windows.FindClose",                    // 🟠 closes a directory-enumeration handle; no data read or exec capability.
+		"golang.org/x/sys/windows.FindFirstFile",                // 🟠 begins immediate-child directory enumeration; read-only, no exec capability.
+		"golang.org/x/sys/windows.FindNextFile",                 // 🟠 advances immediate-child directory enumeration; read-only, no exec capability.
+		"golang.org/x/sys/windows.GENERIC_READ",                 // 🟢 read-only access mask for the volume / path opens; pure constant.
+		"golang.org/x/sys/windows.GetFinalPathNameByHandle",     // 🟠 resolves a displayed file's path from an open handle; read-only, no content I/O.
+		"golang.org/x/sys/windows.GetFileInformationByHandle",   // 🟠 reads a file's volume-internal identity (MFT index); read-only metadata, no I/O of content.
+		"golang.org/x/sys/windows.Handle",                       // 🟢 opaque volume/file handle type; pure type.
+		"golang.org/x/sys/windows.InvalidHandle",                // 🟢 sentinel for a failed OpenFileById result; pure constant.
+		"golang.org/x/sys/windows.NewLazySystemDLL",             // 🔴 loads kernel32.dll for OpenFileById, which x/sys does not wrap; read-only OS loader call. TestInternalDLLProcsArePinned pins the direct DLL/procedure literals.
+		"golang.org/x/sys/windows.OPEN_EXISTING",                // 🟢 CreateFile disposition (open, never create); pure constant.
+		"golang.org/x/sys/windows.Overlapped",                   // 🟢 struct carrying the explicit read offset for raw MFT ReadFile calls; pure data type.
+		"golang.org/x/sys/windows.ReadFile",                     // 🟠 reads raw MFT bytes from the volume handle at an explicit offset; read-only, no write capability.
+		"golang.org/x/sys/windows.UTF16PtrFromString",           // 🟢 converts a Go path to a NUL-terminated UTF-16 pointer for the Windows API; pure function, no I/O.
+		"golang.org/x/sys/windows.UTF16ToString",                // 🟢 converts a UTF-16 name/path buffer back to a Go string; pure function, no I/O.
+		"golang.org/x/sys/windows.Win32finddata",                // 🟢 struct receiving FindFirstFile / FindNextFile entries; pure data type.
+	},
+}
+
+// dllProcSet pins the DLL and procedure names a package may load dynamically.
+type dllProcSet struct {
+	DLLs  []string // NewLazySystemDLL / NewLazyDLL arguments
+	Procs []string // NewProc arguments
+}
+
+// internalPerPackageDLLProcs pins the DLL and procedure names each
+// builtins/internal/<package> may resolve via NewLazySystemDLL/NewLazyDLL/
+// NewProc. The symbol allowlist can't see these string arguments (or the
+// NewProc method), so TestInternalDLLProcsArePinned enforces them here.
+var internalPerPackageDLLProcs = map[string]dllProcSet{
+	"ntfsmft": {
+		DLLs:  []string{"kernel32.dll"},
+		Procs: []string{"OpenFileById"},
+	},
+	"procinfo": {
+		DLLs:  []string{"kernel32.dll"},
+		Procs: []string{"GlobalMemoryStatusEx"},
+	},
 }
 
 // internalAllowedSymbols lists every "importpath.Symbol" permitted in
@@ -400,6 +493,7 @@ var internalAllowedSymbols = []string{
 	"strings.Builder",                            // 🟢 procnetsocket/diskstats: efficient string concatenation; pure in-memory buffer, no I/O.
 	"strings.Contains",                           // 🟢 procnetroute/diskstats: substring check; pure function, no I/O.
 	"strings.ContainsRune",                       // 🟢 diskstats: fast-path check for backslash before unescape; pure function, no I/O.
+	"strings.Count",                              // 🟢 boundedreplace: counts template markers to size a replacement before building it; pure function, no I/O.
 	"strings.Cut",                                // 🟢 diskstats: splits a string at the first separator; pure function, no I/O.
 	"strings.Fields",                             // 🟢 procinfo/procnetroute/procnetsocket/diskstats: splits a string on whitespace; pure function, no I/O.
 	"strings.Join",                               // 🟢 procnetsocket: reconstructs space-containing Unix socket paths from Fields tokens; pure function, no I/O.
@@ -439,6 +533,8 @@ var internalAllowedSymbols = []string{
 	"golang.org/x/sys/unix.KinfoProc",            // 🟢 procinfo (darwin): struct type carrying per-process kinfo_proc data from sysctl; read-only data, no exec capability.
 	"golang.org/x/sys/unix.Major",                // 🟢 procfd (linux): extracts the major device number from a raw dev_t; pure function, no I/O.
 	"golang.org/x/sys/unix.Minor",                // 🟢 procfd (linux): extracts the minor device number from a raw dev_t; pure function, no I/O.
+	"golang.org/x/sys/unix.Uname",                // 🟠 procsyskernel (linux): read-only uname(2) fallback for the machine name when sys/kernel/arch is absent (kernels < 6.1); no write or exec capability.
+	"golang.org/x/sys/unix.Utsname",              // 🟢 procsyskernel (linux): struct type carrying uname(2) data; pure data type.
 	"golang.org/x/sys/unix.MNT_LOCAL",            // 🟢 diskstats (darwin): flag constant indicating a local-only filesystem; pure constant.
 	"golang.org/x/sys/unix.MNT_NOWAIT",           // 🟢 diskstats (darwin): flag constant: do not block on remote FS for getfsstat; pure constant.
 	"golang.org/x/sys/unix.S_IFBLK",              // 🟢 procfd (linux): file-type bitmask constant for block devices; pure constant.
@@ -506,4 +602,53 @@ var internalAllowedSymbols = []string{
 	"golang.org/x/sys/windows.STATUS_INFO_LENGTH_MISMATCH",       // 🟢 procinfo (windows): retry sentinel for an undersized bounded snapshot buffer.
 	"golang.org/x/sys/windows.SYSTEM_PROCESS_INFORMATION",        // 🔴 procinfo (windows): kernel ABI record parsed only after alignment and bounds checks.
 	"golang.org/x/sys/windows.SystemProcessInformation",          // 🟢 procinfo (windows): query class selecting read-only process information; pure constant.
+
+	"bytes.Equal",           // 🟢 ntfsmft: compares decoded extension bytes; pure function, no I/O.
+	"cmp.Compare",           // 🟢 ntfsmft: orders $MFT $DATA segments by VCN; pure function, no I/O.
+	"container/heap.Fix",    // 🟢 ntfsmft: re-establishes a min-heap invariant; pure in-memory.
+	"container/heap.Push",   // 🟢 ntfsmft: pushes onto a top-N min-heap; pure in-memory.
+	"math.MaxInt64",         // 🟢 ntfsmft: rejects raw NTFS size fields whose high bit is set (would wrap negative); pure constant, no I/O.
+	"path/filepath.Clean",   // 🟢 ntfsmft: normalises already-absolute target/exclude paths; pure function, no I/O.
+	"path/filepath.IsAbs",   // 🟢 ntfsmft: rejects relative target/exclude paths so the host process cwd is never consulted; pure function, no I/O.
+	"path/filepath.Match",   // 🟢 ntfsmft: evaluates a --find-glob pattern against a basename; pure function, no I/O.
+	"regexp.Compile",        // 🟢 ntfsmft: compiles a --find-regex pattern with the RE2 engine; pure, no I/O.
+	"regexp.Regexp",         // 🟢 ntfsmft: compiled-regex type held in a match slot; pure type, no I/O.
+	"slices.Clone",          // 🟢 ntfsmft: copies the $MFT segment list before sorting, leaving the caller's order intact; pure, no I/O.
+	"slices.SortFunc",       // 🟢 ntfsmft: orders $MFT $DATA segments by VCN before merging; pure function, no I/O.
+	"sort.Slice",            // 🟢 ntfsmft: orders children/top-N/find results by size/name; pure function, no I/O.
+	"sort.SliceStable",      // 🟢 ntfsmft: stably orders buckets/tree children; pure function, no I/O.
+	"strings.LastIndexByte", // 🟢 ntfsmft: finds the final ASCII extension separator after a non-ASCII UTF-16 decode; pure function, no I/O.
+	"strings.ToLower",       // 🟢 ntfsmft: case-folds names and normalises extensions; pure function, no I/O.
+	"strings.Trim",          // 🟢 ntfsmft: removes literal '.' delimiters to identify dotfile basenames; pure function, no I/O.
+	"strings.TrimPrefix",    // 🟢 ntfsmft: strips a leading dot from an extension; pure function, no I/O.
+	"strings.TrimSuffix",    // 🟢 ntfsmft: strips a trailing backslash from enumeration patterns; pure function, no I/O.
+	"time.Duration",         // 🟢 ntfsmft: pass/wall timing type; pure type, no I/O.
+	"time.Since",            // 🟠 ntfsmft: computes elapsed pass/wall durations; read-only, no side effects.
+	"time.Time",             // 🟢 ntfsmft: created/modified timestamp type on FileEntry; pure data type, no I/O.
+	"time.Unix",             // 🟢 ntfsmft: builds a Time from a displayed file's FILETIME nanoseconds; pure constructor, no I/O.
+	"unsafe.Sizeof",         // 🔴 ntfsmft: byte size of structs passed to DeviceIoControl / OpenFileById; compile-time constant.
+	"golang.org/x/sys/windows.ByHandleFileInformation",      // 🟢 ntfsmft (windows): struct receiving GetFileInformationByHandle output; pure data type.
+	"golang.org/x/sys/windows.CreateFile",                   // 🔴 ntfsmft (windows): opens the raw volume device \\.\<drive>: (GENERIC_READ) and per-path metadata handles; read-only raw-device access, requires Administrator. Bypasses AllowedPaths by design (see AGENTS.md). TestNTFSMFTRawVolumeCapabilitiesArePinned pins every direct call site plus its access mask and flags.
+	"golang.org/x/sys/windows.DeviceIoControl",              // 🔴 ntfsmft (windows): FSCTL_GET_NTFS_VOLUME_DATA read-only IOCTL for volume geometry; no write capability. TestNTFSMFTRawVolumeCapabilitiesArePinned pins every direct call site and the sole permitted control code.
+	"golang.org/x/sys/windows.FILE_ATTRIBUTE_DIRECTORY",     // 🟢 ntfsmft (windows): directory-entry flag; pure constant.
+	"golang.org/x/sys/windows.FILE_ATTRIBUTE_REPARSE_POINT", // 🟢 ntfsmft (windows): junction/symlink/mount-point flag; pure constant.
+	"golang.org/x/sys/windows.FILE_FLAG_BACKUP_SEMANTICS",   // 🟢 ntfsmft (windows): CreateFile flag to open directories by path; pure constant.
+	"golang.org/x/sys/windows.FILE_FLAG_OPEN_REPARSE_POINT", // 🟢 ntfsmft (windows): CreateFile flag to resolve a reparse point's own MFT idx; pure constant.
+	"golang.org/x/sys/windows.FILE_READ_ATTRIBUTES",         // 🟢 ntfsmft (windows): access mask for OpenFileById metadata-only opens; pure constant.
+	"golang.org/x/sys/windows.FILE_SHARE_DELETE",            // 🟢 ntfsmft (windows): share mode allowing concurrent delete; pure constant.
+	"golang.org/x/sys/windows.FILE_SHARE_READ",              // 🟢 ntfsmft (windows): share mode allowing concurrent reads; pure constant.
+	"golang.org/x/sys/windows.FILE_SHARE_WRITE",             // 🟢 ntfsmft (windows): share mode allowing concurrent writes; pure constant.
+	"golang.org/x/sys/windows.FindClose",                    // 🟠 ntfsmft (windows): closes a directory-enumeration handle; no data read or exec capability.
+	"golang.org/x/sys/windows.FindFirstFile",                // 🟠 ntfsmft (windows): begins immediate-child directory enumeration; read-only.
+	"golang.org/x/sys/windows.FindNextFile",                 // 🟠 ntfsmft (windows): advances immediate-child directory enumeration; read-only.
+	"golang.org/x/sys/windows.GENERIC_READ",                 // 🟢 ntfsmft (windows): read-only access mask; pure constant.
+	"golang.org/x/sys/windows.GetFinalPathNameByHandle",     // 🟠 ntfsmft (windows): resolves a displayed file's path from an open handle; read-only, no content I/O.
+	"golang.org/x/sys/windows.GetFileInformationByHandle",   // 🟠 ntfsmft (windows): reads a file's volume-internal identity (MFT index); read-only metadata.
+	"golang.org/x/sys/windows.InvalidHandle",                // 🟢 ntfsmft (windows): sentinel for a failed OpenFileById result; pure constant.
+	"golang.org/x/sys/windows.NewLazySystemDLL",             // 🔴 ntfsmft (windows): loads kernel32.dll for OpenFileById, which x/sys does not wrap; read-only OS loader call. TestInternalDLLProcsArePinned pins the direct DLL/procedure literals.
+	"golang.org/x/sys/windows.OPEN_EXISTING",                // 🟢 ntfsmft (windows): CreateFile disposition (open, never create); pure constant.
+	"golang.org/x/sys/windows.Overlapped",                   // 🟢 ntfsmft (windows): struct carrying the explicit read offset for raw MFT reads; pure data type.
+	"golang.org/x/sys/windows.ReadFile",                     // 🟠 ntfsmft (windows): reads raw MFT bytes at an explicit offset; read-only, no write capability.
+	"golang.org/x/sys/windows.UTF16PtrFromString",           // 🟢 ntfsmft (windows): converts a Go path to a NUL-terminated UTF-16 pointer; pure function, no I/O.
+	"golang.org/x/sys/windows.Win32finddata",                // 🟢 ntfsmft (windows): struct receiving FindFirstFile / FindNextFile entries; pure data type.
 }

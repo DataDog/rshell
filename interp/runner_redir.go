@@ -92,9 +92,9 @@ func (r *Runner) hdocReader(ctx context.Context, rd *syntax.Redirect) (*os.File,
 	// We still construct and buffer the entire heredoc first,
 	// as doing it concurrently would lead to different semantics and be racy.
 	quoted := isQuotedHdoc(rd)
-	expandWord := func(w *syntax.Word) string {
+	expandWord := func(w *syntax.Word) (string, error) {
 		if quoted {
-			return hdocLiteral(w)
+			return hdocLiteral(w), nil
 		}
 		return r.document(w)
 	}
@@ -105,15 +105,31 @@ func (r *Runner) hdocReader(ctx context.Context, rd *syntax.Redirect) (*os.File,
 		if hdocWordRawSize(rd.Hdoc) > MaxHeredocBytes {
 			pr.Close()
 			pw.Close()
-			r.errf("heredoc: content exceeds maximum size (%d bytes)\n", MaxHeredocBytes)
-			return nil, fmt.Errorf("heredoc: content exceeds maximum size (%d bytes)", MaxHeredocBytes)
+			err := &expansionLimitError{message: fmt.Sprintf(
+				"heredoc: content exceeds maximum size (%d bytes)", MaxHeredocBytes)}
+			r.expandErr(err)
+			return nil, err
 		}
-		hdoc := expandWord(rd.Hdoc)
+		hdoc, err := expandWord(rd.Hdoc)
+		if err != nil {
+			pr.Close()
+			pw.Close()
+			r.expandErr(err)
+			return nil, err
+		}
 		if len(hdoc) > MaxHeredocBytes {
 			pr.Close()
 			pw.Close()
-			r.errf("heredoc: content exceeds maximum size (%d bytes)\n", MaxHeredocBytes)
-			return nil, fmt.Errorf("heredoc: content exceeds maximum size (%d bytes)", MaxHeredocBytes)
+			err := &expansionLimitError{message: fmt.Sprintf(
+				"heredoc: content exceeds maximum size (%d bytes)", MaxHeredocBytes)}
+			r.expandErr(err)
+			return nil, err
+		}
+		if err := r.chargeExpansionBytes(int64(len(hdoc))); err != nil {
+			pr.Close()
+			pw.Close()
+			r.expandErr(err)
+			return nil, err
 		}
 		go func() {
 			defer pw.Close()
@@ -142,14 +158,19 @@ func (r *Runner) hdocReader(ctx context.Context, rd *syntax.Redirect) (*os.File,
 		if hdocErr != nil {
 			return
 		}
-		expanded := expandWord(&syntax.Word{Parts: cur})
+		expanded, err := expandWord(&syntax.Word{Parts: cur})
 		cur = cur[:0]
+		if err != nil {
+			hdocErr = err
+			return
+		}
 		newLen := buf.Len() + len(expanded)
 		if buf.Len() > 0 {
 			newLen++ // account for the '\n' separator
 		}
 		if newLen > MaxHeredocBytes {
-			hdocErr = fmt.Errorf("heredoc: content exceeds maximum size (%d bytes)", MaxHeredocBytes)
+			hdocErr = &expansionLimitError{message: fmt.Sprintf(
+				"heredoc: content exceeds maximum size (%d bytes)", MaxHeredocBytes)}
 			return
 		}
 		if buf.Len() > 0 {
@@ -176,8 +197,14 @@ func (r *Runner) hdocReader(ctx context.Context, rd *syntax.Redirect) (*os.File,
 	if hdocErr != nil {
 		pr.Close()
 		pw.Close()
-		r.errf("%s\n", hdocErr)
+		r.expandErr(hdocErr)
 		return nil, hdocErr
+	}
+	if err := r.chargeExpansionBytes(int64(buf.Len())); err != nil {
+		pr.Close()
+		pw.Close()
+		r.expandErr(err)
+		return nil, err
 	}
 	go func() {
 		defer pw.Close()
@@ -200,6 +227,24 @@ func (r *Runner) hdocReader(ctx context.Context, rd *syntax.Redirect) (*os.File,
 	return pr, nil
 }
 
+func (r *Runner) redirectWord(ctx context.Context, word *syntax.Word) (string, error) {
+	// $(<word) runs inside another expansion; keep its scratch buffers separate.
+	previousConfig, previousContext := r.ecfg, r.ectx
+	r.fillExpandConfig(ctx)
+	defer func() { r.ecfg, r.ectx = previousConfig, previousContext }()
+
+	collector := r.newFieldCollector(MaxExpandedArgumentsPerCommand)
+	if !collector.add(word) {
+		return "", fmt.Errorf("redirect expansion failed")
+	}
+	if len(collector.fields) != 1 {
+		err := fmt.Errorf("ambiguous redirect")
+		r.errf("%v\n", err)
+		return "", err
+	}
+	return collector.fields[0], nil
+}
+
 func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, error) {
 	if rd.Hdoc != nil {
 		pr, err := r.hdocReader(ctx, rd)
@@ -219,7 +264,10 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, err
 		return pr, nil
 	}
 
-	arg := r.literal(rd.Word)
+	arg, err := r.redirectWord(ctx, rd.Word)
+	if err != nil {
+		return nil, err
+	}
 
 	// Determine which fd this redirect targets (default: stdout for output ops).
 	orig := &r.stdout

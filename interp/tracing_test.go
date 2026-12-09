@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,6 +55,10 @@ func (c *captureTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 // otherwise be POSTed to intake without making a real network call.
 func newCapturingTelemetry(t *testing.T) (*telemetry.Telemetry, *captureTransport) {
 	t.Helper()
+	// Interpreter tests share one process and collectively execute enough
+	// commands to exhaust the production lifetime limit. Each telemetry test
+	// needs an isolated budget so it can assert the spans from its own run.
+	telemetrySpansStarted.Store(0)
 	ct := &captureTransport{}
 	tel := telemetry.NewTelemetry(
 		&http.Client{Transport: ct},
@@ -109,7 +114,7 @@ func TestRunSpanInvokedViaCLI(t *testing.T) {
 // TestRunSpanCommandAndOptions verifies that the run span records the raw
 // script text supplied via [Script], plus the effective [RunnerOption]
 // configuration (mode, timeout, proc path, host prefix, allowed paths,
-// allowed commands, and allowed system services).
+// allowed commands, elevatable commands, and allowed system services).
 func TestRunSpanCommandAndOptions(t *testing.T) {
 	tel, ct := newCapturingTelemetry(t)
 
@@ -119,6 +124,10 @@ func TestRunSpanCommandAndOptions(t *testing.T) {
 		Script(script),
 		AllowedPaths([]string{dir + ":rw"}),
 		AllowedCommands([]string{"rshell:echo"}),
+		SelectiveElevation([]string{"rshell:echo"}, func(_ context.Context, _ string, run func()) error {
+			run()
+			return nil
+		}),
 		AllowedSystemServices([]SystemServiceControlGrant{
 			{Service: "foo.service", Actions: []SystemServiceAction{SystemServiceRead}},
 		}),
@@ -146,6 +155,7 @@ func TestRunSpanCommandAndOptions(t *testing.T) {
 	assert.Equal(t, dir+":rw", runSpan.Meta["rshell.run.options.allowed_paths"])
 	assert.Equal(t, "false", runSpan.Meta["rshell.run.options.allow_all_commands"])
 	assert.Equal(t, "echo", runSpan.Meta["rshell.run.options.allowed_commands"])
+	assert.Equal(t, "echo", runSpan.Meta["rshell.run.options.elevatable_commands"])
 	assert.Equal(t, "foo.service:read", runSpan.Meta["rshell.run.options.allowed_system_services"])
 	assert.Equal(t, "false", runSpan.Meta["rshell.run.options.systemd_target_configured"])
 }
@@ -182,6 +192,31 @@ func TestRunSpanDetailedTelemetryDisabled(t *testing.T) {
 	}
 	assert.NotEmpty(t, runSpan.Meta["rshell.version"])
 	assert.Equal(t, float64(0), runSpan.Metrics["rshell.run.exit_code"])
+}
+
+// TestRunSpanCommandIsBounded verifies that a large script supplied via
+// [Script] is reported on the run span as a bounded prefix rather than in full,
+// so queued spans cannot retain megabytes of script text.
+func TestRunSpanCommandIsBounded(t *testing.T) {
+	tel, ct := newCapturingTelemetry(t)
+
+	script := "echo hi\n# " + strings.Repeat("x", 1<<20) + "\n"
+	r, err := New(allowAllCommandsOpt(), Script(script), StdIO(nil, io.Discard, io.Discard))
+	require.NoError(t, err)
+	t.Cleanup(func() { r.Close() })
+
+	traceID := newTestTraceID()
+	require.NoError(t, runWithTracedContext(t, r, traceID, script))
+	tel.Stop()
+
+	spans := ct.spansForTrace(t, traceID)
+	runSpan := findOneSpanByResource(spans, "run")
+	require.NotNil(t, runSpan, "expected a run span")
+
+	command := runSpan.Meta["rshell.run.command"]
+	assert.LessOrEqual(t, len(command), maxRunCommandTagBytes+len(telemetryTruncatedMark))
+	assert.True(t, strings.HasPrefix(command, "echo hi\n# xxx"), "the start of the script should be kept")
+	assert.True(t, strings.HasSuffix(command, telemetryTruncatedMark), "truncation should be marked")
 }
 
 // TestRunSpanOutcome verifies the outcome classification on the run span:
@@ -526,6 +561,39 @@ func TestCommandSpanFlagsPaddingAvoidsSubstringCollision(t *testing.T) {
 	flags := cmd.Meta["rshell.command.flags"]
 	assert.Equal(t, ",--filename,", flags)
 	assert.NotContains(t, flags, ",-n,", "a bare -n query must not match a call that only used --filename")
+}
+
+// TestCommandSpanFlagsIsBounded verifies that the flags tag stays within
+// maxCommandFlagsTagBytes for commands with many or very long flags, and that
+// flags are dropped whole rather than cut mid-name.
+func TestCommandSpanFlagsIsBounded(t *testing.T) {
+	tel, ct := newCapturingTelemetry(t)
+
+	r, err := New(allowAllCommandsOpt(), StdIO(nil, io.Discard, io.Discard))
+	require.NoError(t, err)
+	t.Cleanup(func() { r.Close() })
+
+	many := "echo" + strings.Repeat(" --flag-name", 10_000)
+	huge := "printf x --" + strings.Repeat("a", 1<<20)
+
+	traceID := newTestTraceID()
+	require.NoError(t, runWithTracedContext(t, r, traceID, many+"\n"+huge))
+	tel.Stop()
+
+	spans := ct.spansForTrace(t, traceID)
+	echo := findSpanByCommand(spans, "echo")
+	require.NotNil(t, echo)
+	flags := echo.Meta["rshell.command.flags"]
+	assert.LessOrEqual(t, len(flags), maxCommandFlagsTagBytes)
+	assert.True(t, strings.HasPrefix(flags, ",--flag-name,"), "leading flags should be kept")
+	for _, flag := range strings.Split(strings.Trim(flags, ","), ",") {
+		assert.Equal(t, "--flag-name", flag, "flags must not be cut mid-name")
+	}
+
+	printf := findSpanByCommand(spans, "printf")
+	require.NotNil(t, printf)
+	_, ok := printf.Meta["rshell.command.flags"]
+	assert.False(t, ok, "a flag longer than the whole budget should be omitted")
 }
 
 // TestCommandFlagsNoValueLeak is a table-driven test over commandFlags

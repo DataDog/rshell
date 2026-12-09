@@ -23,6 +23,7 @@ var interpAllowedSymbols = []string{
 	"context.Canceled",            // 🟢 sentinel error returned by ctx.Err() when Done was closed by CancelFunc; used to classify the run-span outcome.
 	"context.Context",             // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
 	"context.DeadlineExceeded",    // 🟢 sentinel error returned by ctx.Err() on deadline; used to classify the run-span outcome.
+	"context.WithDeadline",        // 🟢 derives bounded write and outcome contexts without extending the caller's deadline.
 	"context.WithTimeout",         // 🟢 derives a context with a deadline; needed for execution timeout support.
 	"context.WithValue",           // 🟢 derives a context carrying a key-value pair; pure function.
 	"errors.As",                   // 🟢 error type assertion; pure function, no I/O.
@@ -62,6 +63,7 @@ var interpAllowedSymbols = []string{
 	"path/filepath.IsAbs",         // 🟢 checks if path is absolute; pure function, no I/O.
 	"path/filepath.Join",          // 🟢 joins path elements; pure function, no I/O.
 	"path/filepath.ListSeparator", // 🟢 OS-specific path list separator; pure constant.
+	"path/filepath.ToSlash",       // 🟢 identifies cd parent components using native separators without filesystem access.
 	"regexp.MustCompile",          // 🟢 compiles a regular expression, panicking on invalid syntax; pure function, no I/O. Uses RE2 engine (linear-time, no backtracking). Used by the telemetry command-text scrubber (command_scrub.go) to redact secret-shaped substrings before they reach a telemetry tag.
 	"regexp.Regexp",               // 🟢 compiled regular expression type; no I/O side effects. All matching methods are linear-time (RE2).
 	"runtime.GOOS",                // 🟢 current OS name constant; pure constant, no I/O.
@@ -82,8 +84,10 @@ var interpAllowedSymbols = []string{
 	"sync.Once",                   // 🟢 ensures a function runs exactly once; concurrency primitive, no I/O.
 	"sync.WaitGroup",              // 🟢 waits for goroutines to finish; concurrency primitive, no I/O.
 	"sync/atomic.Int64",           // 🟢 atomic int64 counter; concurrency primitive, no I/O.
+	"sync/atomic.Uint64",          // 🟢 atomic uint64 counter used to enforce the process-wide telemetry span limit.
 	"time.Duration",               // 🟢 numeric duration type; pure type, no side effects.
 	"time.Now",                    // 🟠 returns current time; read-only, no mutation.
+	"time.Second",                 // 🟢 constant representing one second; used to build writeOutcomeWaitTimeout; no side effects.
 	"time.Time",                   // 🟢 time value type; pure data, no side effects.
 	"unicode.IsControl",           // 🟢 reports whether a rune is a Unicode control character; pure function, no I/O.
 	"unicode.IsSpace",             // 🟢 reports whether a rune is a Unicode whitespace character; pure function, no I/O.
@@ -91,7 +95,6 @@ var interpAllowedSymbols = []string{
 
 	// --- github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry --- (lightweight span tracer used by the Agent Installer)
 
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry.Span",                 // 🟢 pointer type used to hold a span across the if-block that starts it; no side effects from the type reference itself.
 	"github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry.StartSpanFromContext", // 🟠 starts a span from a parent carried on ctx; registers with the package-global tracer. No I/O here — flushing happens only if the embedding process has also called NewTelemetry.
 
 	// --- mvdan.cc/sh/v3/expand --- (shell word expansion library)
@@ -99,7 +102,7 @@ var interpAllowedSymbols = []string{
 	"mvdan.cc/sh/v3/expand.Config",                 // 🟢 configuration for word expansion; pure type.
 	"mvdan.cc/sh/v3/expand.Document",               // 🟢 expands a here-document; pure function.
 	"mvdan.cc/sh/v3/expand.Environ",                // 🟢 interface for environment variable access; pure interface.
-	"mvdan.cc/sh/v3/expand.Fields",                 // 🟢 expands words into fields (splitting, globbing); core expansion.
+	"mvdan.cc/sh/v3/expand.FieldsSeq",              // 🟢 lazily expands words into fields so callers can enforce resource limits.
 	"mvdan.cc/sh/v3/expand.KeepValue",              // 🟢 sentinel for variable expansion; pure constant.
 	"mvdan.cc/sh/v3/expand.ListEnviron",            // 🟢 converts string slice to Environ; pure function.
 	"mvdan.cc/sh/v3/expand.Literal",                // 🟢 expands a word to a single literal string; pure function.
@@ -120,6 +123,7 @@ var interpAllowedSymbols = []string{
 	"mvdan.cc/sh/v3/syntax.Assign",        // 🟢 AST node for variable assignment; pure type.
 	"mvdan.cc/sh/v3/syntax.BinaryCmd",     // 🟢 AST node for binary command (&&, ||, |); pure type.
 	"mvdan.cc/sh/v3/syntax.Block",         // 🟢 AST node for { } command group; pure type.
+	"mvdan.cc/sh/v3/syntax.BraceExp",      // 🟢 AST node for brace expansion; pure type.
 	"mvdan.cc/sh/v3/syntax.CallExpr",      // 🟢 AST node for simple command call; pure type.
 	"mvdan.cc/sh/v3/syntax.CaseClause",    // 🟢 AST node for case statement; pure type.
 	"mvdan.cc/sh/v3/syntax.ClbOut",        // 🟢 redirect operator constant (>|); pure constant.
@@ -153,6 +157,7 @@ var interpAllowedSymbols = []string{
 	"mvdan.cc/sh/v3/syntax.Redirect",      // 🟢 AST node for I/O redirection; pure type.
 	"mvdan.cc/sh/v3/syntax.RedirOperator", // 🟢 type alias for redirect operator enum; pure type; used as parameter type in remediation write helpers.
 	"mvdan.cc/sh/v3/syntax.SglQuoted",     // 🟢 AST node for single-quoted string; pure type.
+	"mvdan.cc/sh/v3/syntax.SplitBraces",   // 🟢 parses brace syntax in an AST word; no I/O.
 	"mvdan.cc/sh/v3/syntax.Stmt",          // 🟢 AST node for a complete statement; pure type.
 	"mvdan.cc/sh/v3/syntax.Subshell",      // 🟢 AST node for ( ) subshell; pure type.
 	"mvdan.cc/sh/v3/syntax.TestClause",    // 🟢 AST node for [[ ]] test command; pure type.
@@ -187,6 +192,7 @@ var interpPerModeSymbols = map[string][]string{
 		"context.Canceled",            // 🟢 sentinel error returned by ctx.Err() when Done was closed by CancelFunc; used to classify the run-span outcome.
 		"context.Context",             // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
 		"context.DeadlineExceeded",    // 🟢 sentinel error returned by ctx.Err() on deadline; used to classify the run-span outcome.
+		"context.WithDeadline",        // 🟢 derives bounded write and outcome contexts without extending the caller's deadline.
 		"context.WithTimeout",         // 🟢 derives a context with a deadline; needed for execution timeout support.
 		"context.WithValue",           // 🟢 derives a context carrying a key-value pair; pure function.
 		"errors.As",                   // 🟢 error type assertion; pure function, no I/O.
@@ -219,6 +225,7 @@ var interpPerModeSymbols = map[string][]string{
 		"path/filepath.IsAbs",         // 🟢 checks if path is absolute; pure function, no I/O.
 		"path/filepath.Join",          // 🟢 joins path elements; pure function, no I/O.
 		"path/filepath.ListSeparator", // 🟢 OS-specific path list separator; pure constant.
+		"path/filepath.ToSlash",       // 🟢 identifies cd parent components using native separators without filesystem access.
 		"regexp.MustCompile",          // 🟢 compiles a regular expression, panicking on invalid syntax; pure function, no I/O. Uses RE2 engine (linear-time, no backtracking). Used by the telemetry command-text scrubber (command_scrub.go) to redact secret-shaped substrings before they reach a telemetry tag.
 		"regexp.Regexp",               // 🟢 compiled regular expression type; no I/O side effects. All matching methods are linear-time (RE2).
 		"runtime.GOOS",                // 🟢 current OS name constant; pure constant, no I/O.
@@ -239,8 +246,10 @@ var interpPerModeSymbols = map[string][]string{
 		"sync.Once",                   // 🟢 ensures a function runs exactly once; concurrency primitive, no I/O.
 		"sync.WaitGroup",              // 🟢 waits for goroutines to finish; concurrency primitive, no I/O.
 		"sync/atomic.Int64",           // 🟢 atomic int64 counter; concurrency primitive, no I/O.
+		"sync/atomic.Uint64",          // 🟢 atomic uint64 counter used to enforce the process-wide telemetry span limit.
 		"time.Duration",               // 🟢 numeric duration type; pure type, no side effects.
 		"time.Now",                    // 🟠 returns current time; read-only, no mutation.
+		"time.Second",                 // 🟢 constant representing one second; used to build writeOutcomeWaitTimeout; no side effects.
 		"time.Time",                   // 🟢 time value type; pure data, no side effects.
 		"unicode.IsControl",           // 🟢 reports whether a rune is a Unicode control character; pure function, no I/O.
 		"unicode.IsSpace",             // 🟢 reports whether a rune is a Unicode whitespace character; pure function, no I/O.
@@ -248,7 +257,6 @@ var interpPerModeSymbols = map[string][]string{
 
 		// --- github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry ---
 
-		"github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry.Span",                 // 🟢 pointer type used to hold a span across the if-block that starts it; no side effects from the type reference itself.
 		"github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry.StartSpanFromContext", // 🟠 starts a span from a parent carried on ctx; registers with the package-global tracer. No I/O here — flushing happens only if the embedding process has also called NewTelemetry.
 
 		// --- mvdan.cc/sh/v3/expand ---
@@ -256,7 +264,7 @@ var interpPerModeSymbols = map[string][]string{
 		"mvdan.cc/sh/v3/expand.Config",                 // 🟢 configuration for word expansion; pure type.
 		"mvdan.cc/sh/v3/expand.Document",               // 🟢 expands a here-document; pure function.
 		"mvdan.cc/sh/v3/expand.Environ",                // 🟢 interface for environment variable access; pure interface.
-		"mvdan.cc/sh/v3/expand.Fields",                 // 🟢 expands words into fields (splitting, globbing); core expansion.
+		"mvdan.cc/sh/v3/expand.FieldsSeq",              // 🟢 lazily expands words into fields so callers can enforce resource limits.
 		"mvdan.cc/sh/v3/expand.KeepValue",              // 🟢 sentinel for variable expansion; pure constant.
 		"mvdan.cc/sh/v3/expand.ListEnviron",            // 🟢 converts string slice to Environ; pure function.
 		"mvdan.cc/sh/v3/expand.Literal",                // 🟢 expands a word to a single literal string; pure function.
@@ -277,6 +285,7 @@ var interpPerModeSymbols = map[string][]string{
 		"mvdan.cc/sh/v3/syntax.Assign",       // 🟢 AST node for variable assignment; pure type.
 		"mvdan.cc/sh/v3/syntax.BinaryCmd",    // 🟢 AST node for binary command (&&, ||, |); pure type.
 		"mvdan.cc/sh/v3/syntax.Block",        // 🟢 AST node for { } command group; pure type.
+		"mvdan.cc/sh/v3/syntax.BraceExp",     // 🟢 AST node for brace expansion; pure type.
 		"mvdan.cc/sh/v3/syntax.CallExpr",     // 🟢 AST node for simple command call; pure type.
 		"mvdan.cc/sh/v3/syntax.CaseClause",   // 🟢 AST node for case statement; pure type.
 		"mvdan.cc/sh/v3/syntax.ClbOut",       // 🟢 redirect operator constant (>|); pure constant.
@@ -309,6 +318,7 @@ var interpPerModeSymbols = map[string][]string{
 		"mvdan.cc/sh/v3/syntax.RdrOut",       // 🟢 redirect operator constant (>); pure constant.
 		"mvdan.cc/sh/v3/syntax.Redirect",     // 🟢 AST node for I/O redirection; pure type.
 		"mvdan.cc/sh/v3/syntax.SglQuoted",    // 🟢 AST node for single-quoted string; pure type.
+		"mvdan.cc/sh/v3/syntax.SplitBraces",  // 🟢 parses brace syntax in an AST word; no I/O.
 		"mvdan.cc/sh/v3/syntax.Stmt",         // 🟢 AST node for a complete statement; pure type.
 		"mvdan.cc/sh/v3/syntax.Subshell",     // 🟢 AST node for ( ) subshell; pure type.
 		"mvdan.cc/sh/v3/syntax.TestClause",   // 🟢 AST node for [[ ]] test command; pure type.

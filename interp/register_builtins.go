@@ -46,6 +46,7 @@ import (
 	"github.com/DataDog/rshell/builtins/strings_cmd"
 	"github.com/DataDog/rshell/builtins/systemctl"
 	"github.com/DataDog/rshell/builtins/tail"
+	"github.com/DataDog/rshell/builtins/tee"
 	"github.com/DataDog/rshell/builtins/testcmd"
 	"github.com/DataDog/rshell/builtins/tr"
 	truecmd "github.com/DataDog/rshell/builtins/true"
@@ -62,7 +63,7 @@ var registerOnce sync.Once
 
 func registerBuiltins() {
 	registerOnce.Do(func() {
-		for _, cmd := range []builtins.Command{
+		cmds := []builtins.Command{
 			awk.Cmd,
 			breakcmd.Cmd,
 			cat.Cmd,
@@ -100,6 +101,7 @@ func registerBuiltins() {
 			strings_cmd.Cmd,
 			systemctl.Cmd,
 			tail.Cmd,
+			tee.Cmd,
 			testcmd.Cmd,
 			testcmd.BracketCmd,
 			tr.Cmd,
@@ -111,7 +113,12 @@ func registerBuiltins() {
 			vmstat.Cmd,
 			wc.Cmd,
 			xargs.Cmd,
-		} {
+		}
+		// Append platform-specific builtins (e.g. the Windows-only ntfs-du) so
+		// they are registered — and thus listed by `help` and runnable — only on
+		// platforms that support them.
+		cmds = append(cmds, platformBuiltins()...)
+		for _, cmd := range cmds {
 			cmd.Register()
 		}
 	})

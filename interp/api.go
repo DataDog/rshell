@@ -27,7 +27,6 @@ import (
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 
-	"github.com/DataDog/datadog-agent/pkg/fleet/installer/telemetry"
 	"github.com/DataDog/rshell/allowedpaths"
 	"github.com/DataDog/rshell/builtins"
 	internalsystemd "github.com/DataDog/rshell/internal/systemd"
@@ -178,6 +177,13 @@ type runnerState struct {
 	// its own span.
 	inPipeline bool
 
+	// inPipelineStage is set on subshells created for pipeline stages and
+	// inherited by every runner spawned beneath them. Unlike inPipeline it is
+	// never reset when entering a syntax.Subshell: a (…) inside a stage still
+	// runs concurrently with the sibling stages, so it is the flag the
+	// elevation guard relies on. It must not be repurposed for telemetry.
+	inPipelineStage bool
+
 	// totalCount / dispatchedCount / unallowedCount / unknownCount tally
 	// the call() invocations this run observed: how many command
 	// dispatches were attempted in total, how many ran through a
@@ -219,6 +225,12 @@ type runnerState struct {
 
 	lastExpandExit exitStatus // used to surface exit statuses while expanding fields
 
+	// activeFields is the field collector currently expanding a word on this
+	// runner, if any. cmdSubst uses it to charge the output of unquoted
+	// command substitutions against the field budget before the expander
+	// splits it. Subshells do not inherit it.
+	activeFields *fieldCollector
+
 	// startTime is captured once at the beginning of Run() and passed to
 	// all builtin invocations so they share a consistent time reference.
 	startTime time.Time
@@ -236,6 +248,11 @@ type runnerState struct {
 	// atomically, so a `for` loop, a subshell, or an `xargs -n1 rm` pipeline
 	// cannot each start a fresh budget.
 	fileRemovalCount *atomic.Int64
+
+	// expansionByteCount tracks expanded argument, assignment, redirect, and
+	// heredoc bytes across the entire Run invocation. It is shared with
+	// subshells and pipeline stages so nested execution cannot reset the budget.
+	expansionByteCount *atomic.Int64
 }
 
 // A Runner interprets shell programs. It can be reused, but it is not safe for
@@ -261,6 +278,7 @@ type exitStatus struct {
 
 	exiting   bool // whether the current shell is exiting
 	fatalExit bool // whether the current shell is exiting due to a fatal error; err below must not be nil
+	limitExit bool // whether a resource limit must abort the entire script
 
 	// err is a fatal error if fatal is true, or a non-fatal custom error from a handler.
 	// Used so that running a single statement with a custom handler
@@ -557,9 +575,10 @@ func (r *Runner) Reset() {
 	// count against the user-visible MaxTotalVarsBytes cap. Those values are
 	// small and bounded; only the variables that a script itself creates or
 	// modifies should count. ALLOWED_PATHS is operator-configured and
-	// typically a few hundred bytes, so this is safe.
+	// typically a few hundred bytes, so this is safe. This also starts the
+	// run-wide budget that subshells and pipeline stages share.
 	if ov, ok := r.writeEnv.(*overlayEnviron); ok {
-		ov.totalBytes = 0
+		ov.resetAccounting()
 	}
 
 	r.didReset = true
@@ -612,11 +631,11 @@ func (s ExitStatus) Error() string { return fmt.Sprintf("exit status %d", s) }
 // incrementally. To reuse a [Runner] without keeping the internal shell state,
 // call Reset.
 func (r *Runner) Run(ctx context.Context, node syntax.Node) (retErr error) {
-	span, ctx := telemetry.StartSpanFromContext(ctx, "run")
+	span, ctx := startTelemetrySpan(ctx, "run")
 	span.SetTag("rshell.version", version.Version)
 	span.SetTag("rshell.run.invoked_via_cli", r.invokedViaCLI)
 	if !r.disableDetailedTelemetry {
-		span.SetTag("rshell.run.command", scrubCommandText(r.commandText))
+		span.SetTag("rshell.run.command", truncateTelemetryTag(scrubCommandText(r.commandText), maxRunCommandTagBytes))
 		r.setRunOptionTags(span)
 	}
 	defer func() {
@@ -686,8 +705,12 @@ func (r *Runner) Run(ctx context.Context, node syntax.Node) (retErr error) {
 	r.startTime = time.Now()
 	r.globReadDirCount = &atomic.Int64{}
 	r.fileRemovalCount = &atomic.Int64{}
+	r.expansionByteCount = &atomic.Int64{}
 	r.fillExpandConfig(ctx)
-	if err := validateNode(node, r.remediationMode); err != nil {
+	if err := validateNode(ctx, node, r.remediationMode); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return ctxErr
+		}
 		fmt.Fprintln(r.stderr, err)
 		return ExitStatus(2)
 	}
@@ -730,7 +753,7 @@ func (r *Runner) Run(ctx context.Context, node syntax.Node) (retErr error) {
 
 // setRunOptionTags records the effective [RunnerOption] configuration of r
 // on the "run" span.
-func (r *Runner) setRunOptionTags(span *telemetry.Span) {
+func (r *Runner) setRunOptionTags(span rshellTelemetrySpan) {
 	mode := ModeReadOnly
 	if r.remediationMode {
 		mode = ModeRemediation
@@ -762,6 +785,7 @@ func (r *Runner) setRunOptionTags(span *telemetry.Span) {
 	}
 	sort.Strings(allowedCommands)
 	span.SetTag("rshell.run.options.allowed_commands", strings.Join(allowedCommands, ","))
+	span.SetTag("rshell.run.options.elevatable_commands", strings.Join(r.elevatableCommandsList(), ","))
 
 	allowedServices := r.allowedSystemServicesList()
 	serviceEntries := make([]string, 0, len(allowedServices))
@@ -794,6 +818,11 @@ func ParseScript(script, name string) (*syntax.File, error) {
 	if len(script) > MaxScriptBytes {
 		return nil, fmt.Errorf("script size %d bytes exceeds maximum of %d bytes (%d MiB); split the script into smaller pieces",
 			len(script), MaxScriptBytes, MaxScriptBytes/(1024*1024))
+	}
+	// Reject deeply nested scripts before the recursive-descent parser can
+	// overflow the goroutine stack on them. See [MaxNestingDepth].
+	if err := checkScriptNestingDepth(script); err != nil {
+		return nil, err
 	}
 	return syntax.NewParser().Parse(strings.NewReader(script), name)
 }
@@ -903,35 +932,46 @@ func HostPrefix(prefix string) RunnerOption {
 // When not set (default), no commands are allowed.
 func AllowedCommands(names []string) RunnerOption {
 	return func(r *Runner) error {
-		m := make(map[string]bool, len(names))
-		for _, n := range names {
-			if n == "" {
-				return fmt.Errorf("AllowedCommands: empty command name")
-			}
-			idx := strings.Index(n, ":")
-			if idx < 0 {
-				return fmt.Errorf("AllowedCommands: %q missing namespace prefix (expected \"rshell:<command>\")", n)
-			}
-			ns := n[:idx]
-			cmd := n[idx+1:]
-			if strings.Index(cmd, ":") >= 0 {
-				return fmt.Errorf("AllowedCommands: %q contains multiple colons; expected format \"rshell:<command>\"", n)
-			}
-			if ns != "rshell" {
-				return fmt.Errorf("AllowedCommands: %q has unknown namespace %q (only \"rshell\" is supported)", n, ns)
-			}
-			if cmd == "" {
-				return fmt.Errorf("AllowedCommands: %q has empty command name", n)
-			}
-			m[cmd] = true
+		allowed, err := parseAllowedCommands(names)
+		if err != nil {
+			return err
 		}
-		r.allowedCommands = m
+		r.allowedCommands = allowed
 		return nil
 	}
 }
 
+// parseAllowedCommands validates names without constructing a Runner.
+func parseAllowedCommands(names []string) (map[string]bool, error) {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n == "" {
+			return nil, fmt.Errorf("AllowedCommands: empty command name")
+		}
+		idx := strings.Index(n, ":")
+		if idx < 0 {
+			return nil, fmt.Errorf("AllowedCommands: %q missing namespace prefix (expected \"rshell:<command>\")", n)
+		}
+		ns := n[:idx]
+		cmd := n[idx+1:]
+		if strings.Index(cmd, ":") >= 0 {
+			return nil, fmt.Errorf("AllowedCommands: %q contains multiple colons; expected format \"rshell:<command>\"", n)
+		}
+		if ns != "rshell" {
+			return nil, fmt.Errorf("AllowedCommands: %q has unknown namespace %q (only \"rshell\" is supported)", n, ns)
+		}
+		if cmd == "" {
+			return nil, fmt.Errorf("AllowedCommands: %q has empty command name", n)
+		}
+		m[cmd] = true
+	}
+	return m, nil
+}
+
 // SelectiveElevation enables the "sudo <command>" marker for an explicit
 // namespaced command allowlist. It does not add commands to AllowedCommands.
+// Commands that an elevated find -exec/-execdir or xargs runs execute inside
+// the same elevation window, so each must also be in this allowlist.
 func SelectiveElevation(names []string, elevate ElevateFunc) RunnerOption {
 	return func(r *Runner) error {
 		if elevate == nil {
@@ -987,8 +1027,9 @@ func ProcPath(path string) RunnerOption {
 }
 
 // Script attaches the raw script text to report on the "run" telemetry span.
-// It has no effect on parsing or execution; omit it to keep the raw script
-// out of telemetry.
+// The reported text is scrubbed of common secret shapes and cut to its first
+// 4 KiB. It has no effect on parsing or execution; omit it to keep the raw
+// script out of telemetry.
 func Script(text string) RunnerOption {
 	return func(r *Runner) error {
 		r.commandText = text
@@ -1057,26 +1098,37 @@ func (r *Runner) subshell(background bool) *Runner {
 	r2 := &Runner{
 		runnerConfig: r.runnerConfig,
 		runnerState: runnerState{
-			Dir:              r.Dir,
-			Params:           r.Params,
-			stdin:            r.stdin,
-			stdout:           r.stdout,
-			stderr:           r.stderr,
-			runStdin:         r.runStdin,
-			runStdout:        r.runStdout,
-			inPipeline:       r.inPipeline,
-			filename:         r.filename,
-			exit:             r.exit,
-			lastExit:         r.lastExit,
-			startTime:        r.startTime,
-			globReadDirCount: r.globReadDirCount,
-			fileRemovalCount: r.fileRemovalCount,
+			Dir:                r.Dir,
+			Params:             r.Params,
+			stdin:              r.stdin,
+			stdout:             r.stdout,
+			stderr:             r.stderr,
+			runStdin:           r.runStdin,
+			runStdout:          r.runStdout,
+			inPipeline:         r.inPipeline,
+			inPipelineStage:    r.inPipelineStage,
+			filename:           r.filename,
+			exit:               r.exit,
+			lastExit:           r.lastExit,
+			startTime:          r.startTime,
+			globReadDirCount:   r.globReadDirCount,
+			fileRemovalCount:   r.fileRemovalCount,
+			expansionByteCount: r.expansionByteCount,
 		},
 	}
 	r2.writeEnv = newOverlayEnviron(r.writeEnv, background)
 	r2.fillExpandConfig(r.ectx)
 	r2.didReset = true
 	return r2
+}
+
+// releaseVarStorage returns a finished subshell's variable storage to the
+// run-wide budget shared with its parent and siblings. Call it once the
+// subshell from [Runner.subshell] has stopped running.
+func (r *Runner) releaseVarStorage() {
+	if ov, ok := r.writeEnv.(*overlayEnviron); ok {
+		ov.release()
+	}
 }
 
 // classifyRunOutcome maps the error Run() is about to return to a stable,

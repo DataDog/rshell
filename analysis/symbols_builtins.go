@@ -407,6 +407,20 @@ var builtinPerCommandSymbols = map[string][]string{
 		"syscall.Stat_t",                     // 🟢 Unix file stat struct for extracting UID/GID/nlink; read-only type, no I/O.
 		"time.Time",                          // 🟢 time value type; pure data, no side effects.
 	},
+	"ntfsdu": {
+		"context.Context",             // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
+		"encoding/json.MarshalIndent", // 🟢 serialises the scan result to indented JSON; pure function, no I/O.
+		"fmt.Errorf",                  // 🟢 error formatting for --min parsing; pure function, no I/O.
+		"path/filepath.IsAbs",         // 🟢 reports whether a relative-vs-absolute target operand needs WorkDir resolution; pure function, no I/O.
+		"path/filepath.Join",          // 🟢 builds tree-node paths from parent path + basename; pure function, no I/O.
+		"strconv.ParseInt",            // 🟢 parses the numeric part of a --min SIZE value; pure function, no I/O.
+		"strings.TrimSpace",           // 🟢 trims a --min value before parsing; pure function, no I/O.
+		"strings.TrimSuffix",          // 🟢 strips B/i/b suffixes from a --min value; pure function, no I/O.
+		"time.RFC3339",                // 🟢 layout constant for formatting file created/modified times; pure constant.
+		"time.Time",                   // 🟢 created/modified timestamp type carried from the engine into JSON; pure data type, no I/O.
+		// Note: builtins/internal/ntfsmft symbols are exempt from this allowlist
+		// (internal packages are not checked by the builtinAllowedSymbols test).
+	},
 	"pmap": {
 		"context.Context", // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
 		"errors.Is",       // 🟢 error comparison via chain (procmaps sentinels); pure function, no I/O.
@@ -531,24 +545,39 @@ var builtinPerCommandSymbols = map[string][]string{
 		"strings.IndexByte",     // 🟢 finds byte in string; pure function, no I/O.
 	},
 	"sed": {
-		"bufio.NewScanner",  // 🟢 line-by-line input reading (e.g. head, cat); no write or exec capability.
-		"bufio.Scanner",     // 🟢 scanner type for buffered input reading; no write or exec capability.
-		"bytes.IndexByte",   // 🟢 finds a byte in a byte slice; pure function, no I/O.
-		"context.Context",   // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
-		"errors.As",         // 🟢 error type assertion; pure function, no I/O.
-		"errors.New",        // 🟢 creates a simple error value; pure function, no I/O.
-		"fmt.Sprintf",       // 🟢 string formatting; pure function, no I/O.
-		"io.NopCloser",      // 🟢 wraps a Reader with a no-op Close; no side effects.
-		"io.ReadCloser",     // 🟢 interface type; no side effects.
-		"os.FileInfo",       // 🟢 file metadata interface returned by Stat; no I/O side effects.
-		"os.O_RDONLY",       // 🟢 read-only file flag constant; cannot open files by itself.
-		"regexp.Compile",    // 🟢 compiles a regular expression; pure function, no I/O. Uses RE2 engine (linear-time, no backtracking).
-		"regexp.Regexp",     // 🟢 compiled regular expression type; no I/O side effects. All matching methods are linear-time (RE2).
-		"strconv.Atoi",      // 🟢 string-to-int conversion; pure function, no I/O.
-		"strconv.ParseInt",  // 🟢 string-to-int conversion with base/bit-size; pure function, no I/O.
-		"strings.Builder",   // 🟢 efficient string concatenation; pure in-memory buffer, no I/O.
-		"strings.IndexByte", // 🟢 finds byte in string; pure function, no I/O.
-		"strings.Join",      // 🟢 concatenates a slice of strings with a separator; pure function, no I/O.
+		"bufio.NewScanner",    // 🟢 line-by-line input reading (e.g. head, cat); no write or exec capability.
+		"bufio.Scanner",       // 🟢 scanner type for buffered input reading; no write or exec capability.
+		"bytes.Buffer",        // 🟢 in-memory buffer that captures a rewritten file's output for -i before it is written back; no I/O side effects itself.
+		"bytes.NewBuffer",     // 🟢 wraps a capacity-bounded byte slice for in-place input/output buffering; no I/O.
+		"bytes.IndexByte",     // 🟢 finds a byte in a byte slice; pure function, no I/O.
+		"bytes.NewReader",     // 🟢 wraps -i's fully-read original file bytes as an io.Reader for the scanner; pure in-memory, no I/O.
+		"context.Background",  // 🟢 supplies a deliberately non-cancelled root for -i's restore-on-failure write, detached from the primary write's own (possibly just-cancelled) context; pure function, no I/O.
+		"context.Context",     // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
+		"context.WithTimeout", // 🟢 bounds -i's detached restore-on-failure write with its own cleanup deadline (restoreTimeout) so a stall on a slow/stalled backing store can't hang indefinitely; no I/O itself.
+		"errors.As",           // 🟢 error type assertion; pure function, no I/O.
+		"errors.Is",           // 🟢 error comparison; used by readAllChunkedCancellable to detect a normal io.EOF; pure function, no I/O.
+		"errors.New",          // 🟢 creates a simple error value; pure function, no I/O.
+		"fmt.Errorf",          // 🟢 error formatting; pure function, no I/O.
+		"fmt.Sprintf",         // 🟢 string formatting; pure function, no I/O.
+		"io.Closer",           // 🟢 interface for releasing the identity-pinned read handle readAllBounded keeps open across -i's write-back; no capability by itself.
+		"io.EOF",              // 🟢 sentinel error value signaling normal end of input; pure constant.
+		"io.NopCloser",        // 🟢 wraps a Reader with a no-op Close; no side effects.
+		"io.ReadCloser",       // 🟢 interface type; no side effects.
+		"io.Reader",           // 🟢 interface type; parameter type for the shared scan-loop helper (processReader) shared by the streaming and -i paths; no side effects by itself.
+		"os.FileInfo",         // 🟢 file metadata interface returned by Stat; no I/O side effects.
+		"os.O_RDONLY",         // 🟢 read-only file flag constant; cannot open files by itself.
+		"regexp.Compile",      // 🟢 compiles a regular expression; pure function, no I/O. Uses RE2 engine (linear-time, no backtracking).
+		"regexp.Regexp",       // 🟢 compiled regular expression type; no I/O side effects. All matching methods are linear-time (RE2).
+		"strconv.Atoi",        // 🟢 string-to-int conversion; pure function, no I/O.
+		"strconv.ParseInt",    // 🟢 string-to-int conversion with base/bit-size; pure function, no I/O.
+		"strings.Builder",     // 🟢 efficient string concatenation; pure in-memory buffer, no I/O.
+		"strings.Contains",    // 🟢 detects possible regexp assertions (\b, \B, \A, \z) when sizing s/// results; pure function, no I/O.
+		"strings.ContainsAny", // 🟢 detects possible regexp anchors (^, $) when sizing s/// results; pure function, no I/O.
+		"strings.IndexByte",   // 🟢 finds byte in string; pure function, no I/O.
+		"strings.Join",        // 🟢 concatenates a slice of strings with a separator; pure function, no I/O.
+		"time.After",          // 🟢 bounds -i's cancellation-independent identity-pin open (openPinBounded) so a stalled open(2) on the pin's context.Background() call can't hang forever; races against, does not perform, filesystem I/O itself.
+		"time.Duration",       // 🟢 duration type; parameter type for openPinBoundedWithTimeout's explicit timeout (test-only override of the pinOpenTimeout constant); pure integer alias, no I/O.
+		"time.Second",         // 🟢 constant representing one second; used to build restoreTimeout/pinOpenTimeout; no side effects.
 	},
 	"stat": {
 		"context.Context",    // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
@@ -586,6 +615,21 @@ var builtinPerCommandSymbols = map[string][]string{
 		"strconv.ErrRange",  // 🟢 sentinel error value for overflow; pure constant.
 		"strconv.ParseInt",  // 🟢 string-to-int conversion with base/bit-size; pure function, no I/O.
 		"strconv.ParseUint", // 🟢 string-to-unsigned-int conversion; pure function, no I/O.
+	},
+	"tee": {
+		"context.Context", // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
+		"errors.Is",       // 🟢 error comparison; pure function, no I/O.
+		"errors.New",      // 🟢 creates a simple error value; pure function, no I/O.
+		"io.Closer",       // 🟢 interface for releasing an already-issued handle; no capability by itself.
+		"io.EOF",          // 🟢 sentinel error value; pure constant.
+		"io/fs.ModeType",  // 🟢 file mode bit mask distinguishing regular files from special files; pure constant, used only to reject a non-regular write target before open.
+		"io.Reader",       // 🟢 interface type; no side effects.
+		"io.Writer",       // 🟢 interface type for writing; no side effects.
+		"os.O_APPEND",     // 🟢 append-on-write flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
+		"os.O_CREATE",     // 🟢 create-if-missing flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
+		"os.O_TRUNC",      // 🟢 truncate-on-open flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
+		"os.O_WRONLY",     // 🟢 write-only flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
+		"os.PathError",    // 🟢 error type for filesystem path errors; pure type, no I/O.
 	},
 	"testcmd": {
 		"context.Context",     // 🟢 deadline/cancellation plumbing; pure interface, no side effects.
@@ -726,7 +770,7 @@ var builtinPerCommandSymbols = map[string][]string{
 		"unicode/utf8.DecodeRune", // 🟢 decodes first UTF-8 rune from a byte slice; pure function, no I/O.
 		"unicode/utf8.RuneError",  // 🟢 replacement character returned for invalid UTF-8; constant, no I/O.
 		"unicode/utf8.UTFMax",     // 🟢 maximum number of bytes in a UTF-8 encoding; constant, no I/O.
-		"unicode/utf8.Valid",      // 🟢 checks if a byte slice is valid UTF-8; pure function, no I/O.
+		"unicode/utf8.FullRune",   // 🟢 detects complete UTF-8 runes before decoding; pure function, no I/O.
 	},
 	"xargs": {
 		"bufio.NewReaderSize", // 🟢 buffered reader with caller-supplied size; pure wrapper, no I/O capability of its own.
@@ -844,6 +888,7 @@ var callCtxAllFields = []string{
 	"Truncate",
 	"TruncateToZeroIfAtLeast",
 	"WorkDir",
+	"WriteRegularFile",
 }
 
 // builtinPerCommandCallContextFields maps each builtin command name to the
@@ -867,6 +912,7 @@ var builtinPerCommandCallContextFields = map[string][]string{
 	"continue": {},
 	"df":       {},
 	"echo":     {},
+	"ntfsdu":   {"WorkDir"},
 	"exit":     {},
 	"false":    {},
 	"ping":     {},
@@ -982,8 +1028,11 @@ var builtinPerCommandCallContextFields = map[string][]string{
 		"StatFile",
 	},
 	"sed": {
+		"AllowedPathsList",
 		"OpenFile",
+		"OpenRegularFile",
 		"PortableErr",
+		"WriteRegularFile",
 	},
 	"sha256sum": {
 		"OpenRegularFile",
@@ -1004,6 +1053,12 @@ var builtinPerCommandCallContextFields = map[string][]string{
 	"tail": {
 		"OpenFile",
 		"PortableErr",
+	},
+	"tee": {
+		"AllowedPathsList",
+		"OpenFile",
+		"PortableErr",
+		"StatFile",
 	},
 	"testcmd": {
 		"AccessFile",
@@ -1046,6 +1101,7 @@ var builtinAllowedSymbols = []string{
 	"bytes.Equal",                 // 🟢 compares two byte slices for equality; pure function, no I/O.
 	"bytes.Index",                 // 🟢 finds a byte sequence in a byte slice; pure function, no I/O.
 	"bytes.IndexByte",             // 🟢 finds a byte in a byte slice; pure function, no I/O.
+	"bytes.NewBuffer",             // 🟢 wraps a capacity-bounded byte slice; pure in-memory, no I/O.
 	"bytes.NewReader",             // 🟢 wraps a byte slice as an io.Reader; pure in-memory, no I/O.
 	"context.Background",          // 🟢 supplies a non-canceling context for parser and regex helper entrypoints; no side effects.
 	"context.CancelFunc",          // 🟢 cancellation function returned by context.WithTimeout/WithCancel; pure type, no side effects beyond context tree.
@@ -1057,6 +1113,7 @@ var builtinAllowedSymbols = []string{
 	"encoding/hex.EncodeToString", // 🟢 encodes a bounded byte slice as lowercase hexadecimal; pure function, no I/O.
 	"encoding/json.Decoder",       // 🟢 streaming JSON decoder type; acts only through its caller-supplied reader.
 	"encoding/json.Delim",         // 🟢 JSON delimiter token type; pure data, no side effects.
+	"encoding/json.MarshalIndent", // 🟢 ntfsdu: serialises the scan result to indented JSON; pure function, no I/O.
 	"encoding/json.NewDecoder",    // 🟢 constructs a streaming decoder around an existing reader; no I/O capability of its own.
 	"encoding/json.Number",        // 🟢 preserves JSON number source text; pure string type.
 	"encoding/json.RawMessage",    // 🟢 raw JSON byte slice type; pure data with no I/O capability.
@@ -1112,6 +1169,7 @@ var builtinAllowedSymbols = []string{
 	"io/fs.ModeSocket",                                    // 🟢 file mode bit constant for sockets; pure constant.
 	"io/fs.ModeSticky",                                    // 🟢 file mode bit constant for sticky bit; pure constant.
 	"io/fs.ModeSymlink",                                   // 🟢 file mode bit constant for symlinks; pure constant.
+	"io/fs.ModeType",                                      // 🟢 file mode bit mask distinguishing regular files from special files; pure constant, used only to reject a non-regular write target before open.
 	"io/fs.ReadDirFile",                                   // 🟢 read-only directory handle interface; no write capability.
 	"math.Abs",                                            // 🟢 pure floating-point absolute value operation; no side effects.
 	"math.Ceil",                                           // 🟢 pure arithmetic; no side effects.
@@ -1154,7 +1212,11 @@ var builtinAllowedSymbols = []string{
 	"os.FileInfo",                                         // 🟢 file metadata interface returned by Stat; no I/O side effects.
 	"os.IsNotExist",                                       // 🟢 checks if error is "not exist"; pure function, no I/O.
 	"os.ModeSymlink",                                      // 🟢 file mode bit constant identifying a symlink; pure constant, no I/O.
+	"os.O_APPEND",                                         // 🟢 append-on-write flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
+	"os.O_CREATE",                                         // 🟢 create-if-missing flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
 	"os.O_RDONLY",                                         // 🟢 read-only file flag constant; cannot open files by itself.
+	"os.O_TRUNC",                                          // 🟢 truncate-on-open flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
+	"os.O_WRONLY",                                         // 🟢 write-only flag constant; capability gate is callCtx.RemediationMode + the sandbox's write-open path, not the flag itself.
 	"os.PathError",                                        // 🟢 error type for filesystem path errors; pure type, no I/O.
 	"path/filepath.Base",                                  // 🟢 returns the last element of a path; pure function, no I/O.
 	"path/filepath.Clean",                                 // 🟢 normalizes a path lexically (collapses ".", "..", duplicate separators); pure function, no I/O.
@@ -1219,6 +1281,7 @@ var builtinAllowedSymbols = []string{
 	"strings.Trim",                                        // 🟢 removes a fixed set of leading/trailing characters; pure function, no I/O.
 	"strings.TrimPrefix",                                  // 🟢 removes a leading prefix from a string; pure function, no I/O.
 	"strings.TrimSpace",                                   // 🟢 removes leading/trailing whitespace; pure function.
+	"strings.TrimSuffix",                                  // 🟢 ntfsdu: strips B/i/b suffixes from a --min SIZE value; pure function, no I/O.
 	"syscall.ByHandleFileInformation",                     // 🟢 Windows file info struct for extracting nlink; read-only type, no I/O.
 	"syscall.EACCES",                                      // 🟢 POSIX errno constant for permission denied; pure constant, no I/O.
 	"syscall.EISDIR",                                      // 🟢 error number constant for "is a directory"; pure constant, no I/O.
@@ -1231,6 +1294,7 @@ var builtinAllowedSymbols = []string{
 	"syscall.RawConn",                                     // 🟠 pins a descriptor while a callback safely inspects it; no data access by itself.
 	"syscall.Stat_t",                                      // 🟢 file stat struct for extracting UID/GID/nlink; read-only type, no I/O.
 	"sync.Once",                                           // 🟢 one-time execution primitive used for idempotent reader cleanup.
+	"time.After",                                          // 🟢 fires a channel once after a duration, used to race/bound an otherwise-uninterruptible blocking call (e.g. sed -i's cancellation-independent identity-pin open); no I/O itself.
 	"time.Duration",                                       // 🟢 duration type; pure integer alias, no I/O.
 	"time.Hour",                                           // 🟢 constant representing one hour; no side effects.
 	"time.Millisecond",                                    // 🟢 constant representing one millisecond; no side effects.
@@ -1239,6 +1303,7 @@ var builtinAllowedSymbols = []string{
 	"time.Parse",                                          // 🟢 parses timestamps according to a caller-supplied layout; pure function, no I/O.
 	"time.ParseDuration",                                  // 🟢 parses Go duration strings (e.g. "1s"); pure function, no I/O.
 	"time.ParseInLocation",                                // 🟢 parses timestamps in a caller-supplied location; pure function, no I/O.
+	"time.RFC3339",                                        // 🟢 layout constant for formatting ntfs-du file created/modified times; pure constant.
 	"time.RFC3339Nano",                                    // 🟢 standard RFC3339 timestamp layout with optional fractional seconds; pure constant.
 	"time.Second",                                         // 🟢 constant representing one second; no side effects.
 	"time.Time",                                           // 🟢 time value type; pure data, no side effects.
